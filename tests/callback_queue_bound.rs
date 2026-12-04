@@ -7,7 +7,7 @@
 //! The first callback blocks on a gate, so the worker drains nothing while
 //! the child floods; the count can't depend on timing.
 
-use launch_pad::{process::Process, ProcessManager};
+use launch_pad::{ProcessManager, process::Process};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;

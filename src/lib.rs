@@ -396,6 +396,7 @@ impl ProcessManager {
         let mut started = Instant::now();
         let mut dropped_stdout: u64 = 0;
         let mut dropped_stderr: u64 = 0;
+        let mut worker_closed_logged = false;
         let mut last_drop_log = Instant::now()
             .checked_sub(Duration::from_secs(5))
             .unwrap_or_else(Instant::now);
@@ -491,10 +492,13 @@ impl ProcessManager {
                                 );
                             }
                             EnqueueResult::Closed => {
-                                warn!(
-                                    "launch-pad callback worker closed; dropped stdout for {:?}",
-                                    key
-                                );
+                                if !worker_closed_logged {
+                                    warn!(
+                                        "launch-pad callback worker closed; dropping further stdout/stderr for {:?}",
+                                        key
+                                    );
+                                    worker_closed_logged = true;
+                                }
                             }
                         }
                     }
@@ -516,10 +520,13 @@ impl ProcessManager {
                                 );
                             }
                             EnqueueResult::Closed => {
-                                warn!(
-                                    "launch-pad callback worker closed; dropped stderr for {:?}",
-                                    key
-                                );
+                                if !worker_closed_logged {
+                                    warn!(
+                                        "launch-pad callback worker closed; dropping further stdout/stderr for {:?}",
+                                        key
+                                    );
+                                    worker_closed_logged = true;
+                                }
                             }
                         }
                     }
@@ -692,7 +699,7 @@ async fn enqueue_lifecycle_callback(
     fut: ReturnFuture,
     kind: &str,
 ) {
-    if let Err(_) = tx.send(fut).await {
+    if tx.send(fut).await.is_err() {
         warn!(
             "launch-pad callback worker closed; could not enqueue {}",
             kind
