@@ -47,6 +47,16 @@ const MAX_EXPONENTIAL_BACKOFF: Duration = Duration::from_secs(60);
 /// Default uptime after which a process is considered to have recovered.
 const DEFAULT_RESTART_COUNT_RESET_AFTER: Duration = Duration::from_secs(60);
 
+/// Cap on queued stdout/stderr/start/exit callback futures per managed process.
+///
+/// Callbacks run on a single worker task so journal/log I/O stays ordered. An
+/// unbounded queue let a child that flooded stderr (for example Cosmic iced
+/// clients repeating `Protocol error 2 on object wl_shm_pool@…`) grow the
+/// session manager's RSS without limit while the worker awaited each `warn!`.
+/// When this queue is full, new stdout/stderr lines are dropped; start/exit
+/// still try once and log if they cannot enqueue.
+const CALLBACK_QUEUE_CAPACITY: usize = 1024;
+
 #[derive(Clone)]
 pub struct ProcessManager {
     inner: Arc<RwLock<ProcessManagerInner>>,
@@ -182,7 +192,7 @@ impl ProcessManager {
         );
         let mut callbacks = std::mem::take(&mut process.callbacks);
         let cancel_timeout = process.cancel_timeout;
-        let (callback_tx, mut callback_rx) = mpsc::unbounded_channel();
+        let (callback_tx, mut callback_rx) = mpsc::channel(CALLBACK_QUEUE_CAPACITY);
 
         let cancel_token = self.cancel_token.child_token();
 
@@ -227,14 +237,14 @@ impl ProcessManager {
         // This adds futures into a queue and executes them in a separate task, in order
         // to both ensure execution of callbacks is in the same order the events are
         // received, and to avoid blocking the reception of events if a callback is slow
-        // to return.
+        // to return. Capacity is bounded (see CALLBACK_QUEUE_CAPACITY).
         tokio::spawn(async move {
             while let Some(f) = callback_rx.recv().await {
                 f.await
             }
         });
         if let Some(on_start) = &callbacks.on_start {
-            let _ = callback_tx.send(on_start(self.clone(), key, false));
+            enqueue_callback(&callback_tx, on_start(self.clone(), key, false), "on_start");
         }
         tokio::spawn(self.clone().process_loop(
             key,
@@ -358,7 +368,7 @@ impl ProcessManager {
         cancel_token: CancellationToken,
         mut command: Child,
         callbacks: ProcessCallbacks,
-        callback_tx: mpsc::UnboundedSender<ReturnFuture>,
+        callback_tx: mpsc::Sender<ReturnFuture>,
         mut stdin_rx: mpsc::Receiver<Cow<'static, [u8]>>,
     ) {
         let (mut stdout, mut stderr) = match (command.stdout.take(), command.stderr.take()) {
@@ -377,6 +387,11 @@ impl ProcessManager {
             .take()
             .expect("No stdin in process, even though we should be piping it");
         let mut started = Instant::now();
+        let mut dropped_stdout: u64 = 0;
+        let mut dropped_stderr: u64 = 0;
+        let mut last_drop_log = Instant::now()
+            .checked_sub(Duration::from_secs(5))
+            .unwrap_or_else(Instant::now);
         loop {
             tokio::select! {
                 _ = cancel_token.cancelled() => {
@@ -449,12 +464,28 @@ impl ProcessManager {
                 }
                 Ok(Some(stdout_line)) = stdout.next_line() => {
                     if let Some(on_stdout) = &callbacks.on_stdout {
-                        let _ = callback_tx.send(on_stdout(self.clone(), key, stdout_line));
+                        if !try_enqueue_callback(&callback_tx, on_stdout(self.clone(), key, stdout_line)) {
+                            dropped_stdout = dropped_stdout.saturating_add(1);
+                            maybe_log_callback_drops(
+                                &mut last_drop_log,
+                                key,
+                                &mut dropped_stdout,
+                                &mut dropped_stderr,
+                            );
+                        }
                     }
                 }
                 Ok(Some(stderr_line)) = stderr.next_line() => {
                     if let Some(on_stderr) = &callbacks.on_stderr {
-                        let _ = callback_tx.send(on_stderr(self.clone(), key, stderr_line));
+                        if !try_enqueue_callback(&callback_tx, on_stderr(self.clone(), key, stderr_line)) {
+                            dropped_stderr = dropped_stderr.saturating_add(1);
+                            maybe_log_callback_drops(
+                                &mut last_drop_log,
+                                key,
+                                &mut dropped_stdout,
+                                &mut dropped_stderr,
+                            );
+                        }
                     }
                 }
                 ret = command.wait() => {
@@ -510,7 +541,11 @@ impl ProcessManager {
                                     .take()
                                     .expect("No stdin in process, even though we should be piping it");
                                 if let Some(on_start) = &callbacks.on_start {
-                                    let _ = callback_tx.send(on_start(self.clone(), key, true));
+                                    enqueue_callback(
+                                        &callback_tx,
+                                        on_start(self.clone(), key, true),
+                                        "on_start(restart)",
+                                    );
                                 }
                                 continue;
                             }
@@ -588,6 +623,49 @@ impl ProcessManager {
     }
 
     // TODO methods for modifying other process data
+}
+
+/// Queue a callback if there is room. Returns false when the bounded queue is
+/// full (caller may count a drop). The future is dropped on Full so memory stays
+/// O(CALLBACK_QUEUE_CAPACITY).
+fn try_enqueue_callback(tx: &mpsc::Sender<ReturnFuture>, fut: ReturnFuture) -> bool {
+    match tx.try_send(fut) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => false,
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
+/// Best-effort enqueue for rare lifecycle callbacks. Logs when the queue is full
+/// instead of silently dropping start notifications.
+fn enqueue_callback(tx: &mpsc::Sender<ReturnFuture>, fut: ReturnFuture, kind: &str) {
+    if !try_enqueue_callback(tx, fut) {
+        warn!(
+            "launch-pad callback queue full; dropped {} (cap {})",
+            kind, CALLBACK_QUEUE_CAPACITY
+        );
+    }
+}
+
+fn maybe_log_callback_drops(
+    last_drop_log: &mut Instant,
+    key: ProcessKey,
+    dropped_stdout: &mut u64,
+    dropped_stderr: &mut u64,
+) {
+    if last_drop_log.elapsed() < Duration::from_secs(5) {
+        return;
+    }
+    if *dropped_stdout == 0 && *dropped_stderr == 0 {
+        return;
+    }
+    warn!(
+        "launch-pad callback queue full for {:?}: dropped {} stdout + {} stderr lines (cap {}); further floods will keep dropping",
+        key, dropped_stdout, dropped_stderr, CALLBACK_QUEUE_CAPACITY
+    );
+    *dropped_stdout = 0;
+    *dropped_stderr = 0;
+    *last_drop_log = Instant::now();
 }
 
 struct ProcessData {
