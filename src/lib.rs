@@ -47,14 +47,16 @@ const MAX_EXPONENTIAL_BACKOFF: Duration = Duration::from_secs(60);
 /// Default uptime after which a process is considered to have recovered.
 const DEFAULT_RESTART_COUNT_RESET_AFTER: Duration = Duration::from_secs(60);
 
-/// Cap on queued stdout/stderr/start/exit callback futures per managed process.
+/// Cap on queued stdout/stderr/start callback futures per managed process.
 ///
 /// Callbacks run on a single worker task so journal/log I/O stays ordered. An
 /// unbounded queue let a child that flooded stderr (for example Cosmic iced
 /// clients repeating `Protocol error 2 on object wl_shm_pool@…`) grow the
 /// session manager's RSS without limit while the worker awaited each `warn!`.
-/// When this queue is full, new stdout/stderr lines are dropped; start/exit
-/// still try once and log if they cannot enqueue.
+/// When this queue is full, new stdout/stderr lines are dropped. Lifecycle
+/// `on_start` awaits a slot (bounded by this capacity) so a restart after a
+/// flood still gets its start callback. `on_exit` is not queued; it is awaited
+/// inline in the process loop.
 const CALLBACK_QUEUE_CAPACITY: usize = 1024;
 
 #[derive(Clone)]
@@ -244,7 +246,12 @@ impl ProcessManager {
             }
         });
         if let Some(on_start) = &callbacks.on_start {
-            enqueue_callback(&callback_tx, on_start(self.clone(), key, false), "on_start");
+            enqueue_lifecycle_callback(
+                &callback_tx,
+                on_start(self.clone(), key, false),
+                "on_start",
+            )
+            .await;
         }
         tokio::spawn(self.clone().process_loop(
             key,
@@ -450,6 +457,11 @@ impl ProcessManager {
                         exit_code = Some(137);
                     }
 
+                    flush_callback_drops(
+                        key,
+                        &mut dropped_stdout,
+                        &mut dropped_stderr,
+                    );
                     if let Some(on_exit) = &callbacks.on_exit {
                         // wait for this to complete before potentially restarting
                         on_exit(self.clone(), key, exit_code, false).await;
@@ -464,27 +476,51 @@ impl ProcessManager {
                 }
                 Ok(Some(stdout_line)) = stdout.next_line() => {
                     if let Some(on_stdout) = &callbacks.on_stdout {
-                        if !try_enqueue_callback(&callback_tx, on_stdout(self.clone(), key, stdout_line)) {
-                            dropped_stdout = dropped_stdout.saturating_add(1);
-                            maybe_log_callback_drops(
-                                &mut last_drop_log,
-                                key,
-                                &mut dropped_stdout,
-                                &mut dropped_stderr,
-                            );
+                        match try_enqueue_callback(
+                            &callback_tx,
+                            on_stdout(self.clone(), key, stdout_line),
+                        ) {
+                            EnqueueResult::Queued => {}
+                            EnqueueResult::Full => {
+                                dropped_stdout = dropped_stdout.saturating_add(1);
+                                maybe_log_callback_drops(
+                                    &mut last_drop_log,
+                                    key,
+                                    &mut dropped_stdout,
+                                    &mut dropped_stderr,
+                                );
+                            }
+                            EnqueueResult::Closed => {
+                                warn!(
+                                    "launch-pad callback worker closed; dropped stdout for {:?}",
+                                    key
+                                );
+                            }
                         }
                     }
                 }
                 Ok(Some(stderr_line)) = stderr.next_line() => {
                     if let Some(on_stderr) = &callbacks.on_stderr {
-                        if !try_enqueue_callback(&callback_tx, on_stderr(self.clone(), key, stderr_line)) {
-                            dropped_stderr = dropped_stderr.saturating_add(1);
-                            maybe_log_callback_drops(
-                                &mut last_drop_log,
-                                key,
-                                &mut dropped_stdout,
-                                &mut dropped_stderr,
-                            );
+                        match try_enqueue_callback(
+                            &callback_tx,
+                            on_stderr(self.clone(), key, stderr_line),
+                        ) {
+                            EnqueueResult::Queued => {}
+                            EnqueueResult::Full => {
+                                dropped_stderr = dropped_stderr.saturating_add(1);
+                                maybe_log_callback_drops(
+                                    &mut last_drop_log,
+                                    key,
+                                    &mut dropped_stdout,
+                                    &mut dropped_stderr,
+                                );
+                            }
+                            EnqueueResult::Closed => {
+                                warn!(
+                                    "launch-pad callback worker closed; dropped stderr for {:?}",
+                                    key
+                                );
+                            }
                         }
                     }
                 }
@@ -513,6 +549,11 @@ impl ProcessManager {
                         }
                         !ret.success() && (inner.max_restarts > process.restarts)
                     };
+                    flush_callback_drops(
+                        key,
+                        &mut dropped_stdout,
+                        &mut dropped_stderr,
+                    );
                     if let Some(on_exit) = &callbacks.on_exit {
                         // wait for this to complete before potentially restarting
                         on_exit(self.clone(), key, ret.code(), is_restarting).await;
@@ -541,11 +582,12 @@ impl ProcessManager {
                                     .take()
                                     .expect("No stdin in process, even though we should be piping it");
                                 if let Some(on_start) = &callbacks.on_start {
-                                    enqueue_callback(
+                                    enqueue_lifecycle_callback(
                                         &callback_tx,
                                         on_start(self.clone(), key, true),
                                         "on_start(restart)",
-                                    );
+                                    )
+                                    .await;
                                 }
                                 continue;
                             }
@@ -625,24 +667,35 @@ impl ProcessManager {
     // TODO methods for modifying other process data
 }
 
-/// Queue a callback if there is room. Returns false when the bounded queue is
-/// full (caller may count a drop). The future is dropped on Full so memory stays
-/// O(CALLBACK_QUEUE_CAPACITY).
-fn try_enqueue_callback(tx: &mpsc::Sender<ReturnFuture>, fut: ReturnFuture) -> bool {
+enum EnqueueResult {
+    Queued,
+    Full,
+    Closed,
+}
+
+/// Queue a stdout/stderr callback if there is room. The future is dropped on
+/// Full so memory stays O(CALLBACK_QUEUE_CAPACITY). Closed is separate from Full
+/// so a dead worker is not counted as a flood drop.
+fn try_enqueue_callback(tx: &mpsc::Sender<ReturnFuture>, fut: ReturnFuture) -> EnqueueResult {
     match tx.try_send(fut) {
-        Ok(()) => true,
-        Err(mpsc::error::TrySendError::Full(_)) => false,
-        Err(mpsc::error::TrySendError::Closed(_)) => false,
+        Ok(()) => EnqueueResult::Queued,
+        Err(mpsc::error::TrySendError::Full(_)) => EnqueueResult::Full,
+        Err(mpsc::error::TrySendError::Closed(_)) => EnqueueResult::Closed,
     }
 }
 
-/// Best-effort enqueue for rare lifecycle callbacks. Logs when the queue is full
-/// instead of silently dropping start notifications.
-fn enqueue_callback(tx: &mpsc::Sender<ReturnFuture>, fut: ReturnFuture, kind: &str) {
-    if !try_enqueue_callback(tx, fut) {
+/// Await a queue slot for lifecycle `on_start`. Must not use try_send: after a
+/// stderr flood the queue can be full exactly when a restart fires, and dropping
+/// on_start would skip cosmic-session's systemd scope move.
+async fn enqueue_lifecycle_callback(
+    tx: &mpsc::Sender<ReturnFuture>,
+    fut: ReturnFuture,
+    kind: &str,
+) {
+    if let Err(_) = tx.send(fut).await {
         warn!(
-            "launch-pad callback queue full; dropped {} (cap {})",
-            kind, CALLBACK_QUEUE_CAPACITY
+            "launch-pad callback worker closed; could not enqueue {}",
+            kind
         );
     }
 }
@@ -656,6 +709,11 @@ fn maybe_log_callback_drops(
     if last_drop_log.elapsed() < Duration::from_secs(5) {
         return;
     }
+    flush_callback_drops(key, dropped_stdout, dropped_stderr);
+    *last_drop_log = Instant::now();
+}
+
+fn flush_callback_drops(key: ProcessKey, dropped_stdout: &mut u64, dropped_stderr: &mut u64) {
     if *dropped_stdout == 0 && *dropped_stderr == 0 {
         return;
     }
@@ -665,7 +723,6 @@ fn maybe_log_callback_drops(
     );
     *dropped_stdout = 0;
     *dropped_stderr = 0;
-    *last_drop_log = Instant::now();
 }
 
 struct ProcessData {
